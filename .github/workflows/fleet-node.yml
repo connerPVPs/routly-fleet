@@ -1,0 +1,201 @@
+name: Fleet Opencode Node
+on:
+  workflow_dispatch:
+    inputs:
+      master_url:
+        description: "Master base URL (e.g. http://bore.pub:PORT)"
+        required: true
+      node_id:
+        description: "Node identity (default: auto)"
+        default: ""
+      duration_min:
+        description: "How long this node stays up (minutes, max 350)"
+        default: "350"
+  workflow_call:
+    inputs:
+      master_url:
+        type: string
+        required: true
+      node_id:
+        type: string
+        default: ""
+      duration_min:
+        type: string
+        default: "350"
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    # GitHub hard-kills jobs at 360m; stop earlier so the keeper can replace us.
+    timeout-minutes: 355
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: actions/checkout@v4
+
+      - name: Record lifetime window
+        run: |
+          echo "NODE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+          DUR="${{ inputs.duration_min }}"; [ "$DUR" -gt 350 ] && DUR=350
+          echo "NODE_DURATION_MIN=$DUR" >> "$GITHUB_ENV"
+          echo "NODE_END_AT=$(( $(date +%s) + DUR * 60 ))" >> "$GITHUB_ENV"
+          echo "node lifetime: ${DUR}m"
+
+      # Pinned release tarball: the interactive installer uses a FIFO/trace trick
+      # that stalls on non-TTY runners.
+      - name: Install opencode CLI
+        run: |
+          OC_VER=1.19.6
+          mkdir -p "$HOME/.opencode/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/opencode/releases/download/v${OC_VER}/opencode-linux-x64.tar.gz" \
+            | tar -xz -C "$HOME/.opencode/bin" opencode
+          chmod +x "$HOME/.opencode/bin/opencode"
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          echo "OC_BIN=$HOME/.opencode/bin/opencode" >> "$GITHUB_ENV"
+          "$HOME/.opencode/bin/opencode" --version
+
+      - name: Install bore
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$HOME/bin" bore
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/bore" --version
+
+      - name: Start gateway pool
+        env:
+          OC_POOL_SIZE: "8"
+          OC_MAX_PER_INSTANCE: "1"
+          OC_QUEUE_MAX: "2000"
+          OC_STALL_MS: "330000"
+          OC_TIMEOUT_MS: "300000"
+          OC_MAX_REQ_PER_CHILD: "120"
+        run: |
+          cd fleet
+          setsid node server.mjs > gateway.log 2>&1 < /dev/null &
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8787/health > /dev/null 2>&1 && break
+            sleep 1
+          done
+          if ! curl -fsS http://127.0.0.1:8787/health; then
+            echo "--- gateway.log ---"; cat gateway.log; exit 1
+          fi
+          echo "--- gateway.log ---"; head -20 gateway.log
+
+      # First request on a cold gateway pays the `opencode serve` child startup
+      # (~10-20s), which would look like a stall to the master's 30s deadline.
+      - name: Warm up gateway
+        run: |
+          # Warm the pool (2 batches of 4, one per instance) without a burst:
+          # the provider rate-limits per account, so 19 nodes must not all fire
+          # 8 generations at once. A cold node is still usable — the master
+          # retries on another node and this one warms up under real traffic.
+          TMP=$(mktemp -d); OK=0
+          for round in 1 2; do
+            for i in $(seq 1 2); do
+              ( curl -s --max-time 40 -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8787/v1/chat/completions \
+                  -H 'Content-Type: application/json' \
+                  -d '{"model":"big-pickle","messages":[{"role":"user","content":"ping"}],"max_completion_tokens":5}' > "$TMP/$round-$i" 2>/dev/null || echo 000 > "$TMP/$round-$i" ) &
+            done
+            wait
+            N=$(grep -l '^200$' "$TMP"/$round-* 2>/dev/null | wc -l)
+            echo "warmup round $round: $N/2 instances answered"
+            if [ "$N" -ge 2 ]; then OK=$((OK+N)); break; fi
+            OK=$((OK+N)); sleep 3
+          done
+          if [ "$OK" -eq 0 ]; then
+            echo "::warning::gateway warmup answered nothing (provider throttle?) — exposing anyway, watchdog will recycle if it stays dead"
+          fi
+
+      - name: Expose node via bore.pub
+        id: expose
+        run: |
+          for i in $(seq 1 12); do
+            nohup bore local 8787 --to bore.pub > /tmp/bore.log 2>&1 &
+            sleep 3
+            PORT=$(grep -oE 'bore\.pub:[0-9]+' /tmp/bore.log | head -n1 | cut -d: -f2 || true)
+            [ -n "$PORT" ] && break
+            pkill -x bore || true
+            sleep 1
+          done
+          if [ -z "$PORT" ]; then echo "bore tunnel failed"; cat /tmp/bore.log; exit 1; fi
+          echo "node_url=http://bore.pub:$PORT" >> "$GITHUB_OUTPUT"
+          echo "node public url: http://bore.pub:$PORT"
+
+      - name: Register + heartbeat
+        env:
+          MASTER_URL: ${{ inputs.master_url }}
+          NODE_ID: ${{ inputs.node_id != '' && inputs.node_id || format('node-{0}', github.run_id) }}
+          NODE_PUBLIC_URL: ${{ steps.expose.outputs.node_url }}
+          NODE_STARTED_AT: ${{ env.NODE_STARTED_AT }}
+          NODE_DURATION_MIN: ${{ env.NODE_DURATION_MIN }}
+        run: |
+          setsid node fleet/node-agent.mjs > agent.log 2>&1 < /dev/null &
+          sleep 4
+          cat agent.log
+
+      # Upstream hard-blocks are per-IP, so a blocked node must die fast and let
+      # the keeper dispatch a replacement on a fresh runner (fresh IP). The
+      # watchdog also walks away a few minutes before the 6h job limit.
+      - name: Quota + stall watchdog → release runner so the keeper respawns it
+        env:
+          NODE_PUBLIC_URL: ${{ steps.expose.outputs.node_url }}
+        run: |
+          STREAK=0
+          HANG=0
+          PUBFAIL=0
+          LAST=-1
+          NOPROG=0
+          TICK=0
+          while [ "$(date +%s)" -lt "$(( NODE_END_AT - 240 ))" ]; do
+            # the completion probe costs a real upstream generation, so only
+            # fire it every 20th tick (5 min); otherwise the fleet's own
+            # watchdogs burn the per-IP quota while idle and every node ends up
+            # in the provider's silent hang window
+            CODE="skip"
+            if [ $(( TICK % 20 )) -eq 0 ]; then
+              CODE=$(curl -s -o /dev/null --max-time 20 -w "%{http_code}" -X POST http://127.0.0.1:8787/v1/chat/completions \
+                -H 'Content-Type: application/json' \
+                -d '{"model":"big-pickle","messages":[{"role":"user","content":"ping"}],"max_completion_tokens":5}' || echo 000)
+            fi
+            PUB=$(curl -s --max-time 8 -o /dev/null -w "%{http_code}" "$NODE_PUBLIC_URL/health" || echo 000)
+            if [ "$PUB" = "200" ]; then PUBFAIL=0; else PUBFAIL=$((PUBFAIL+1)); fi
+            if [ "$PUBFAIL" -ge 3 ]; then
+              echo "::error::public bore tunnel dead (HTTP $PUB x3) — recycling runner for a fresh tunnel"
+              exit 1
+            fi
+            H=$(curl -s http://127.0.0.1:8787/health || echo '{}')
+            read -r SERVED INFL <<<"$(printf '%s' "$H" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let j={};try{j=JSON.parse(s)}catch{};const inf=(j.instances||[]).reduce((a,x)=>a+(x.inflight||0),0);console.log((j.served||0)+" "+inf)})')"
+            echo "watchdog probe: HTTP $CODE public=$PUB served=$SERVED inflight=$INFL remaining=$(( (NODE_END_AT - $(date +%s)) / 60 ))m"
+            if [ "$CODE" != "skip" ]; then
+              if [ "$CODE" = "429" ] || [ "$CODE" = "403" ]; then STREAK=$((STREAK+1)); else STREAK=0; fi
+              if [ "$STREAK" -ge 2 ]; then
+                echo "::error::node quota-blocked (HTTP $CODE x2) — releasing runner for respawn"
+                exit 1
+              fi
+              # quota hangs have no status at all: two 20s timeouts in a row is dead
+              if [ "$CODE" = "000" ]; then HANG=$((HANG+1)); else HANG=0; fi
+              if [ "$HANG" -ge 2 ]; then
+                echo "::error::node request hangs (no response x2) — releasing runner for a fresh IP"
+                exit 1
+              fi
+            fi
+            if [ "$SERVED" = "$LAST" ] && [ "${INFL:-0}" -gt 0 ]; then NOPROG=$((NOPROG+1)); else NOPROG=0; fi
+            LAST=$SERVED
+            if [ "$NOPROG" -ge 24 ]; then
+              echo "::error::node stalled (no completions in ~6m with work in flight) — releasing runner for a fresh IP"
+              exit 1
+            fi
+            TICK=$((TICK+1))
+            sleep 15
+          done
+          echo "node reached drain window; leaving so the keeper can spawn a fresh IP"
+
+      - name: Stay alive until lifetime ends
+        run: |
+          LEFT=$(( NODE_END_AT - $(date +%s) ))
+          [ "$LEFT" -gt 0 ] && sleep "$LEFT" || true
