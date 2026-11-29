@@ -82,6 +82,7 @@ class Pool {
   pick() {
     let best = null;
     for (const inst of this.instances) {
+      if (inst.dead) continue;
       if (inst.inflight >= MAX_PER_INSTANCE) continue;
       if (inst.handled >= MAX_REQ_PER_CHILD) continue;
       if (!best || inst.inflight < best.inflight) best = inst;
@@ -109,6 +110,7 @@ class Pool {
     if (w) {
       let next = null;
       for (const i of this.instances) {
+        if (i.dead) continue;
         if (i.inflight >= MAX_PER_INSTANCE) continue;
         if (i.handled >= MAX_REQ_PER_CHILD) continue;
         if (!next || i.inflight < next.inflight) next = i;
@@ -120,6 +122,18 @@ class Pool {
 }
 
 const pool = new Pool();
+
+// A wedged `opencode serve` child answers instantly with an empty turn. Kill it
+// so the respawn handler replaces it, and skip it until then so a retry lands on
+// a healthy instance instead of the corpse.
+function recycleInstance(inst, reason) {
+  if (!inst || inst.dead) return;
+  inst.dead = true;
+  try {
+    console.error(`[pool] instance :${inst.port} ${reason}; recycling`);
+    inst.child.kill("SIGKILL");
+  } catch {}
+}
 
 // lightweight per-node counters the fleet agent heartbeats to the master
 const metrics = { served: 0, ok: 0, err_429: 0, err_other: 0, started: Date.now() };
@@ -197,7 +211,7 @@ function startServeInstance(port) {
   child.on("exit", (code, sig) => {
     respawn(`exited code=${code} sig=${sig}`);
   });
-  return { port, child, inflight: 0, handled: 0, busySince: 0, base: `http://127.0.0.1:${port}`, lastError: errbuf };
+  return { port, child, inflight: 0, handled: 0, busySince: 0, dead: false, base: `http://127.0.0.1:${port}`, lastError: errbuf };
 }
 
 pool.instances = Array.from({ length: POOL_SIZE }, (_, i) => startServeInstance(BASE_PORT + i));
@@ -527,22 +541,33 @@ function parseToolCallsFromText(rawText, allowedTools) {
 
 async function completeTurn(modelID, systemPrompt, prompt, isAborted) {
   const shortModel = resolveModel(modelID).upstream;
-  const inst = await pool.pick();
-  let sessionID = null;
-  try {
-    sessionID = await ocCreateSession(inst);
-    const r = await ocStreamTurn(inst, sessionID, shortModel, systemPrompt, prompt, null, isAborted);
-    if (!r.done && !r.err) {
-      const e = new Error(`timeout after ${REQ_TIMEOUT_MS}ms waiting for model reply`);
-      e.timeout = true;
-      throw e;
+  let lastErr = null;
+  for (let attempt = 0; attempt < POOL_SIZE; attempt++) {
+    const inst = await pool.pick();
+    let sessionID = null;
+    let empty = false;
+    try {
+      sessionID = await ocCreateSession(inst);
+      const r = await ocStreamTurn(inst, sessionID, shortModel, systemPrompt, prompt, null, isAborted);
+      if (!r.done && !r.err) {
+        const e = new Error(`timeout after ${REQ_TIMEOUT_MS}ms waiting for model reply`);
+        e.timeout = true;
+        throw e;
+      }
+      if (r.err && !r.text) throw new Error(r.err);
+      if (!r.text && !r.reasoning && !r.err) {
+        empty = true;
+        lastErr = new Error("empty completion");
+        continue;
+      }
+      return { text: r.text, reasoning: r.reasoning, tokens: r.tokens, instance: inst.port };
+    } finally {
+      if (sessionID) ocDeleteSession(inst, sessionID);
+      if (empty) recycleInstance(inst, "returned empty");
+      pool.release(inst);
     }
-    if (r.err && !r.text) throw new Error(r.err);
-    return { text: r.text, reasoning: r.reasoning, tokens: r.tokens, instance: inst.port };
-  } finally {
-    if (sessionID) ocDeleteSession(inst, sessionID);
-    pool.release(inst);
   }
+  throw lastErr || new Error("empty completion");
 }
 
 // ---------- HTTP helpers ----------
@@ -642,13 +667,11 @@ async function handleChat(req, res) {
 
   let pinst = null;
   let sessionID = null;
+  let st = null;
   try {
-    pinst = await pool.pick();
-    sessionID = await ocCreateSession(pinst);
-
     // relay real token deltas; with tools we hold content until the end so the
     // <fx_tool_call> protocol never leaks into the visible text
-    const st = await ocStreamTurn(pinst, sessionID, modelShort, systemPrompt, prompt, (kind, d) => {
+    const onDelta = (kind, d) => {
       if (aborted) return;
       ensureHeaders();
       if (kind === "reasoning") {
@@ -662,7 +685,26 @@ async function handleChat(req, res) {
           choices: [{ index: 0, delta: { content: d }, finish_reason: null }],
         });
       }
-    }, () => aborted);
+    };
+
+    // A wedged child answers instantly with an empty turn. Retry on another
+    // instance (safe while no bytes have been streamed yet) and recycle the bad
+    // child so it cannot poison later requests.
+    for (let attempt = 0; attempt < POOL_SIZE; attempt++) {
+      pinst = await pool.pick();
+      sessionID = await ocCreateSession(pinst);
+      st = await ocStreamTurn(pinst, sessionID, modelShort, systemPrompt, prompt, onDelta, () => aborted);
+      const empty = !st.text && !st.reasoning && !st.err;
+      if (empty && !headersSent && !aborted && attempt < POOL_SIZE - 1) {
+        recycleInstance(pinst, "returned empty (stream)");
+        ocDeleteSession(pinst, sessionID);
+        pool.release(pinst);
+        pinst = null; sessionID = null; st = null;
+        continue;
+      }
+      break;
+    }
+    if (!st) throw new Error("no instance available");
 
     let lastText = st.text;
     let lastReasoning = st.reasoning;
