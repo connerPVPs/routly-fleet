@@ -15,6 +15,8 @@ const HTTP_PORT = Number(process.env.MASTER_HTTP_PORT || 8443);
 const INTERNAL_PORT = Number(process.env.MASTER_INTERNAL_PORT || 8444);
 // hardcoded shared fleet token (override-able by env, never a required secret)
 const FLEET_TOKEN = process.env.FLEET_TOKEN || "ocfleet-2026-shared";
+// key required to use the public model API (/v1/*). Empty = no auth (legacy).
+const MODEL_API_KEY = process.env.MODEL_API_KEY || "";
 // keep the generator from building an unbounded backlog when upstream slows
 const LOAD_MAX_INFLIGHT = Number(process.env.OC_LOAD_MAX_INFLIGHT || 600);
 // a node that has not produced response headers within this window is treated
@@ -85,6 +87,19 @@ function authed(req, p) {
   if (req.method === "GET" && OPEN_GET.has(p)) return true;
   if (!FLEET_TOKEN) return true;
   return (req.headers.authorization || "").replace(/^Bearer\s+/i, "") === FLEET_TOKEN;
+}
+
+// /v1/* (models + chat) requires MODEL_API_KEY when configured. Accepts a
+// standard `Authorization: Bearer <key>` header, `x-api-key`, or `?key=`.
+function modelAuthed(req, url) {
+  if (!MODEL_API_KEY) return true;
+  // the loopback-only internal listener is trusted (load generator)
+  const host = req.headers.host || "";
+  if (host.endsWith(`:${INTERNAL_PORT}`)) return true;
+  const bearer = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  const xkey = req.headers["x-api-key"] || "";
+  const qkey = url.searchParams.get("key") || url.searchParams.get("api_key") || "";
+  return bearer === MODEL_API_KEY || xkey === MODEL_API_KEY || qkey === MODEL_API_KEY;
 }
 
 function healthyList() {
@@ -267,7 +282,7 @@ function startLoad(rpm, duration_min, model) {
     const t0 = Date.now();
     try {
       const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/v1/chat/completions`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: { "Content-Type": "application/json", ...(MODEL_API_KEY ? { Authorization: `Bearer ${MODEL_API_KEY}` } : {}) },
         body: JSON.stringify({ model, messages: [{ role: "user", content: "Reply with the single word: ok" }], max_completion_tokens: 10 }),
         signal: AbortSignal.timeout(320000),
       });
@@ -347,6 +362,12 @@ async function route(req, res) {
   const url = new URL(req.url, "https://fleet");
   const p = url.pathname;
 
+  // the model API (/v1/*) requires MODEL_API_KEY when it is configured
+  if ((p === "/v1" || p.startsWith("/v1/")) && !modelAuthed(req, url)) {
+    json(res, 401, { error: { message: "invalid or missing api key", type: "invalid_request_error" } });
+    return;
+  }
+
   if (req.method === "GET" && (p === "/" || p === "/index.html")) {
     const html = fs.readFileSync(new URL("./public/index.html", import.meta.url));
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -357,7 +378,7 @@ async function route(req, res) {
 
   if (req.method === "GET" && (p === "/v1" || p === "/v1/")) {
     json(res, 200, {
-      ok: true, base_url: `${publicUrl()}/v1`, auth: "no key required; any value works",
+      ok: true, base_url: `${publicUrl()}/v1`, auth: MODEL_API_KEY ? "required: Authorization: Bearer <key>" : "no key required",
       endpoints: ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/responses"],
     });
     return;
