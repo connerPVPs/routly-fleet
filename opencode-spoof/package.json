@@ -1,0 +1,28 @@
+{
+  "name": "opencode-spoof",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Use your own opencode account's models (including free ones) from any OpenAI-compatible client, with native tool calling",
+  "type": "module",
+  "scripts": {
+    "start": "bun packages/spoof/spoof.mjs",
+    "bridge": "bun packages/bridge/bridge.mjs",
+    "check": "bun packages/spoof/setup-check.mjs",
+    "test": "bun packages/spoof/test-spoof.mjs",
+    "build:exe": "bun build packages/spoof/standalone-entry.mjs --compile --outfile dist/opencode-spoof.exe"
+  },
+  "keywords": [
+    "opencode",
+    "openai-compatible",
+    "proxy",
+    "local",
+    "tool-calling",
+    "llm"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@opencode/client": "^2.3.0",
+    "@opencode/sdk": "^2.3.0",
+    "openai": "^7.57.0"
+  }
+}
