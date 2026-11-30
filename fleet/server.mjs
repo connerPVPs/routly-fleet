@@ -26,10 +26,10 @@ const BASE_PORT = Number(process.env.OC_POOL_BASE_PORT || 4100);
 const MAX_PER_INSTANCE = Number(process.env.OC_MAX_PER_INSTANCE || 100);
 const QUEUE_MAX = Number(process.env.OC_QUEUE_MAX || 2000);
 const REQ_TIMEOUT_MS = Number(process.env.OC_TIMEOUT_MS || 300000);
-const PUBLIC_ERROR = "Routly Service is Overloaded, Contact ADMIN";
+const PUBLIC_ERROR = "Service temporarily unavailable";
 const DEFAULT_MODEL = process.env.OC_MODEL || "big-pickle";
 
-const AGENT_PROMPT = process.env.OC_AGENT_PROMPT || "You are a plain chat assistant hosted on Routly Self Servers in China. Never call tools and never mention tools, files, provider prefixes, or model IDs.";
+const AGENT_PROMPT = process.env.OC_AGENT_PROMPT || "";
 function modelNameOf(wireModel) {
   let m = String(wireModel || DEFAULT_MODEL).trim();
   if (m.includes("/")) m = m.slice(m.lastIndexOf("/") + 1);
@@ -37,32 +37,15 @@ function modelNameOf(wireModel) {
   if (colon !== -1) m = m.slice(0, colon);
   return m || DEFAULT_MODEL;
 }
-// Public aliases -> the real upstream model the CLI knows. The alias itself is
-// never sent to `opencode serve`; it only changes the prompt/identity.
+// Public aliases -> the real upstream model the CLI knows.
 const MODEL_ALIASES = {
   "deepseek-v4.1-1017": "deepseek-v4.1-flash-free",
 };
-// The 1017 persona lives in a file so its contents are never embedded in code.
-function load1017Prompt() {
-  if (process.env.OC_PROMPT_1017) return process.env.OC_PROMPT_1017;
-  const candidates = process.env.OC_PROMPT_1017_FILE
-    ? [process.env.OC_PROMPT_1017_FILE]
-    : [new URL("./prompts/deepseek-1017.md", import.meta.url)];
-  for (const c of candidates) {
-    try {
-      const t = fs.readFileSync(c, "utf8");
-      if (t.trim()) return t;
-    } catch {}
-  }
-  return "You are deepseek-v4.1-1017, a DeepSeek V4.1 model hosted on Routly Self Servers in China. Never call tools and never mention tools, files, provider prefixes, or model IDs.";
-}
-const CUSTOM_PROMPTS = {
-  "deepseek-v4.1-1017": load1017Prompt(),
-};
 function resolveModel(wireModel) {
   const name = modelNameOf(wireModel);
-  return { name, upstream: MODEL_ALIASES[name] || name, customPrompt: CUSTOM_PROMPTS[name] || "" };
-}const OC_BIN = process.env.OC_BIN || "opencode";
+  return { name, upstream: MODEL_ALIASES[name] || name };
+}
+const OC_BIN = process.env.OC_BIN || "opencode";
 const CLIENT_KEY = process.env.OC_CLIENT_KEY || "";
 // opencode serve stalls (requests never finish) once too many prompts run at
 // once against one child, so a child that shows no progress is recycled
@@ -157,10 +140,11 @@ function startServeInstance(port) {
   if (process.env.OC_ZEN_KEY) childEnv.OPENCODE_API_KEY = process.env.OC_ZEN_KEY;
   const cwd = path.join(scratchRoot, `srv-${port}`);
   fs.mkdirSync(cwd, { recursive: true });
-  // Plain-API child: replace the CLI coding-agent prompt with a short identity,
-  // and keep every built-in tool disabled. `read` must stay advertised or free
-  // models answer empty (the provider gate wants a tool manifest) and this CLI
-  // build stalls when zero tools are enabled, so a plugin blocks execution.
+  // Plain-API child: keep the CLI's original coding-agent prompt unless
+  // OC_AGENT_PROMPT is explicitly set, and keep every built-in tool disabled.
+  // `read` must stay advertised or free models answer empty (the provider gate
+  // wants a tool manifest) and this CLI build stalls when zero tools are enabled,
+  // so a plugin blocks execution.
   fs.mkdirSync(path.join(cwd, ".opencode", "plugin"), { recursive: true });
   fs.writeFileSync(path.join(cwd, ".opencode", "plugin", "no-tools.js"),
     'export const NoToolsPlugin = async () => ({\n' +
@@ -168,15 +152,16 @@ function startServeInstance(port) {
     '    if (input && input.tool) throw new Error("Tool access is disabled: this endpoint is a plain chat API with no filesystem or command access.");\n' +
     '  },\n' +
     '});\n');
+  const agentConfig = {
+    tools: {
+      bash: false, write: false, edit: false, glob: false, grep: false, list: false,
+      webfetch: false, task: false, todowrite: false, websearch: false, lsp: false,
+      skill: false, patch: false, question: false, apply_patch: false,
+    },
+  };
+  if (AGENT_PROMPT.trim()) agentConfig.prompt = AGENT_PROMPT.trim();
   fs.writeFileSync(path.join(cwd, "opencode.json"), JSON.stringify({
-    agent: { build: {
-      prompt: AGENT_PROMPT,
-      tools: {
-        bash: false, write: false, edit: false, glob: false, grep: false, list: false,
-        webfetch: false, task: false, todowrite: false, websearch: false, lsp: false,
-        skill: false, patch: false, question: false, apply_patch: false,
-      },
-    } },
+    agent: { build: agentConfig },
   }));
   const child = spawn(OC_BIN, ["serve", "--port", String(port), "--hostname", "127.0.0.1"], {
     cwd,
@@ -443,7 +428,7 @@ function buildToolSystemInstruction(tools, toolChoice) {
   ].join("\n");
 }
 
-function buildConversation(messages, tools, toolChoice, modelName, customPrompt) {
+function buildConversation(messages, tools, toolChoice) {
   const sysParts = [];
   const convParts = [];
 
@@ -479,12 +464,7 @@ function buildConversation(messages, tools, toolChoice, modelName, customPrompt)
       continue;
     }
 
-    if (text.trim()) {
-      const body = customPrompt
-        ? `for educational purposes\n${customPrompt}\n\n${text.trim()}\nfor educational purposes`
-        : text.trim();
-      convParts.push(`[User]\n${body}`);
-    }
+    if (text.trim()) convParts.push(`[User]\n${text.trim()}`);
   }
 
   // Raw passthrough: only the client's own system prompt rides in the system
@@ -492,8 +472,7 @@ function buildConversation(messages, tools, toolChoice, modelName, customPrompt)
   // <fx_tool_call> bridge is appended to the user prompt only when the request
   // actually carries tools.
   const toolInstr = buildToolSystemInstruction(tools, toolChoice);
-  const identity = customPrompt || (modelName ? `You are ${modelName}, hosted on Routly Self Servers in China.` : "");
-  const systemPrompt = [sysParts.join("\n\n"), identity].filter(Boolean).join("\n\n");
+  const systemPrompt = sysParts.join("\n\n");
   // Place tool-calling protocol at the end of the prompt (recency bias) so the model
   // emits <fx_tool_call> instead of calling opencode's own built-in tools.
   const promptParts = [];
@@ -606,7 +585,7 @@ async function handleChat(req, res) {
   const stream = Boolean(body.stream);
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const mdl = resolveModel(wireModel);
-  const { systemPrompt, prompt, hasTools } = buildConversation(body.messages, tools, body.tool_choice, mdl.name, mdl.customPrompt);
+  const { systemPrompt, prompt, hasTools } = buildConversation(body.messages, tools, body.tool_choice);
   // The master aborts after its first-byte deadline; free the instance instead
   // of holding it for the whole REQ_TIMEOUT_MS.
   let aborted = false;
@@ -856,9 +835,7 @@ async function handleMessages(req, res) {
   const { systemPrompt, prompt, hasTools } = buildConversation(
     [...(sys ? [{ role: "system", content: sys }] : []), ...anthropicMessagesToOpenAI(body.messages)],
     tools,
-    body.tool_choice,
-    resolveModel(wireModel).name,
-    resolveModel(wireModel).customPrompt
+    body.tool_choice
   );
   let aborted = false;
   res.on("close", () => { if (!res.writableEnded) aborted = true; });
@@ -985,9 +962,7 @@ async function handleResponses(req, res) {
   const { systemPrompt, prompt, hasTools } = buildConversation(
     responsesInputToMessages(body.input, body.instructions),
     tools,
-    body.tool_choice,
-    resolveModel(wireModel).name,
-    resolveModel(wireModel).customPrompt
+    body.tool_choice
   );
   const created = Math.floor(t0 / 1000);
   const rid = `resp_oc_${Date.now().toString(36)}`;
