@@ -40,6 +40,7 @@ function modelNameOf(wireModel) {
 // Public aliases -> the real upstream model the CLI knows.
 const MODEL_ALIASES = {
   "deepseek-v4.1-1017": "deepseek-v4.1-flash-free",
+  "deepseek-v4.1-flash": "deepseek-v4.1-flash-free",
 };
 function resolveModel(wireModel) {
   const name = modelNameOf(wireModel);
