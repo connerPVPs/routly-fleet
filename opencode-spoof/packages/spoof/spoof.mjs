@@ -291,6 +291,8 @@ const PROJECT_ID = (() => {
   return "global"
 })()
 
+const MODEL_ALIASES = { "deepseek-v4.1-flash": "deepseek-v4.1-flash-free" }
+
 const normalizeModel = (raw) => {
   let model = String(raw ?? "")
   let variant
@@ -302,6 +304,7 @@ const normalizeModel = (raw) => {
   // clients scope ids by provider: "opencode/glm-...", "new-provider-8/glm-..."
   const slash = model.lastIndexOf("/")
   if (slash !== -1) model = model.slice(slash + 1)
+  if (MODEL_ALIASES[model]) model = MODEL_ALIASES[model]
   return { model, variant }
 }
 
