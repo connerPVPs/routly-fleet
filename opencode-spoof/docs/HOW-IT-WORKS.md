@@ -243,7 +243,7 @@ Accept: */*
 {
   "model": "glm-5.3-flash-free",
   "messages": [
-    { "role": "system", "content": "<opencode agent prompt>\n\n# Operating mode override\n<...>\n\n# Additional instructions\n<your system prompt>" },
+    { "role": "system", "content": "<opencode agent prompt>\n\n<your system prompt>" },
     <your messages, unchanged>
   ],
   "tools": [
